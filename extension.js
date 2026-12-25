@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -21,7 +22,7 @@ import { boxLayoutOrientation } from './compat.js';
 
 const CLIPBOARD_TYPE = St.ClipboardType.CLIPBOARD;
 
-const INDICATOR_ICON = 'edit-paste-symbolic';
+const INDICATOR_ICON = 'icons/ghost-symbolic.svg';
 
 let DELAYED_SELECTION_TIMEOUT = 750;
 let MAX_REGISTRY_LENGTH       = 15;
@@ -70,6 +71,7 @@ export default class ClipboardIndicatorExtension extends Extension {
             clipboard: St.Clipboard.get_default(),
             settings: this.getSettings(),
             openSettings: this.openPreferences,
+            path: this.path,
             uuid: this.uuid
         });
 
@@ -83,9 +85,14 @@ export default class ClipboardIndicatorExtension extends Extension {
     }
 }
 
-const ClipboardIndicator = GObject.registerClass({
-    GTypeName: 'ClipboardIndicator'
-}, class ClipboardIndicator extends PanelMenu.Button {
+// A plain function: _init() runs before private methods exist on the object
+function indicatorIcon (extensionPath) {
+    const file = Gio.File.new_for_path(`${extensionPath}/${INDICATOR_ICON}`);
+    return new Gio.FileIcon({ file });
+}
+
+const ClipboardIndicator = GObject.registerClass(
+class ClipboardIndicator extends PanelMenu.Button {
     #refreshInProgress = false;
     #_imagePreviewOverlay = null;
     #moveFirstOnClose = [];
@@ -141,7 +148,7 @@ const ClipboardIndicator = GObject.registerClass({
         this.hbox = hbox;
 
         this.icon = new St.Icon({
-            icon_name: INDICATOR_ICON,
+            gicon: indicatorIcon(this.extension.path),
             style_class: 'system-status-icon clipboard-indicator-icon'
         });
 
@@ -261,6 +268,7 @@ const ClipboardIndicator = GObject.registerClass({
         this._entryItem.add_child(this.searchEntry);
 
         this.menu.connect('open-state-changed', (self, open) => {
+            if (open) this.#fitListsToScreen();
             this._setFocusOnOpenTimeout = setTimeout(() => {
                 if (!open) return;
 
@@ -398,7 +406,7 @@ const ClipboardIndicator = GObject.registerClass({
             ...boxLayoutOrientation(true)
         });
         this.emptyStateSection.add_child(new St.Icon({
-            icon_name: INDICATOR_ICON,
+            gicon: indicatorIcon(this.extension.path),
             style_class: 'system-status-icon clipboard-indicator-icon',
             x_align: Clutter.ActorAlign.CENTER
         }));
@@ -567,15 +575,60 @@ const ClipboardIndicator = GObject.registerClass({
             menuItem.label.set_text(this._truncate(entry.getStringValue(), MAX_ENTRY_LENGTH));
         }
         else if (entry.isImage()) {
-            this.registry.getEntryAsImage(entry).then(img => {
-                img.add_style_class_name('clipboard-menu-img-preview');
-                if (menuItem.previewImage) {
-                    menuItem.remove_child(menuItem.previewImage);
-                }
-                menuItem.previewImage = img;
-                menuItem.insert_child_below(img, menuItem.label);
-            });
+            this.#setEntryThumbnail(menuItem);
         }
+    }
+
+    #setEntryThumbnail (menuItem) {
+        if (menuItem.previewImage) return;
+
+        const bin = new St.Bin({
+            style_class: 'clipboard-menu-img-preview',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        let destroyed = false;
+        bin.connect('destroy', () => destroyed = true);
+        menuItem.previewImage = bin;
+        menuItem.insert_child_below(bin, menuItem.label);
+
+        this.registry.getEntryAsTexture(menuItem.entry).then(actor => {
+            if (!actor) return;
+            if (destroyed) {
+                actor.destroy();
+                return;
+            }
+
+            // Sized relative to the screen, never enlarged past the original
+            const monitor = Main.layoutManager.currentMonitor;
+            this.#fitTexture(actor, monitor.width * 0.22, monitor.height * 0.18,
+                (width, height) => actor.set_size(width, height));
+            bin.set_child(actor);
+        }).catch(e => console.error('Clipboard Indicator: failed to load thumbnail', e));
+    }
+
+    // Calls apply() with the size that fits the box, once the texture is loaded
+    #fitTexture (actor, maxW, maxH, apply) {
+        let handlerId = 0;
+        const disconnect = () => {
+            if (handlerId) actor.disconnect(handlerId);
+            handlerId = 0;
+        };
+        const fit = () => {
+            const [, natW] = actor.get_preferred_width(-1);
+            const [, natH] = actor.get_preferred_height(-1);
+            if (natW <= 0 || natH <= 0) return false;
+
+            disconnect();
+            const scale = Math.min(1, maxW / natW, maxH / natH);
+            apply(Math.round(natW * scale), Math.round(natH * scale));
+            return true;
+        };
+
+        // A cached texture is already loaded and will not notify again
+        if (actor.content && fit()) return;
+
+        handlerId = actor.connect('notify::content', fit);
+        actor.connect('destroy', disconnect);
     }
 
     _findNextMenuItem (currentMenutItem) {
@@ -1314,7 +1367,7 @@ const ClipboardIndicator = GObject.registerClass({
         if (!this._notifSource) {
             this._notifSource = new MessageTray.Source({
                 title: 'Clipboard Indicator',
-                'icon-name': INDICATOR_ICON
+                'gicon': indicatorIcon(this.extension.path)
             });
 
             this._notifSource.connect('destroy', () => {
@@ -1731,6 +1784,16 @@ const ClipboardIndicator = GObject.registerClass({
         }, 50);
     }
 
+    #fitListsToScreen () {
+        const monitor = Main.layoutManager.currentMonitor;
+        const { scaleFactor } = St.ThemeContext.get_for_stage(global.stage);
+        // CSS pixels are multiplied by the scale factor, so divide it out
+        const height = fraction => Math.round(monitor.height * fraction / scaleFactor);
+
+        this.historyScrollView?.set_style(`max-height: ${height(0.55)}px;`);
+        this.favoritesScrollView?.set_style(`max-height: ${height(0.3)}px;`);
+    }
+
     #showImagePreview (entry, onClose = null) {
         this.#closeImagePreview();
         this.menu.close();
@@ -1769,8 +1832,8 @@ const ClipboardIndicator = GObject.registerClass({
             return Clutter.EVENT_PROPAGATE;
         });
 
-        const maxW = Math.floor(monitor.width * 0.5);
-        const maxH = Math.floor(monitor.height * 0.4);
+        const maxW = Math.floor(monitor.width * 0.85);
+        const maxH = Math.floor(monitor.height * 0.85);
 
         const bin = new St.Bin({
             x_align: Clutter.ActorAlign.CENTER,
@@ -1792,24 +1855,8 @@ const ClipboardIndicator = GObject.registerClass({
             if (this.#_imagePreviewOverlay !== overlay) return;
             if (!actor) return;
 
-            let contentHandlerId = actor.connect('notify::content', () => {
-                const [, natW] = actor.get_preferred_width(-1);
-                const [, natH] = actor.get_preferred_height(-1);
-
-                if (natW > 0 && natH > 0) {
-                    actor.disconnect(contentHandlerId);
-                    contentHandlerId = null;
-                    const scale = Math.min(1, maxW / natW, maxH / natH);
-                    bin.set_size(Math.round(natW * scale), Math.round(natH * scale));
-                }
-            });
-
-            actor.connect('destroy', () => {
-                if (contentHandlerId) {
-                    actor.disconnect(contentHandlerId);
-                    contentHandlerId = null;
-                }
-            });
+            this.#fitTexture(actor, maxW, maxH,
+                (width, height) => bin.set_size(width, height));
 
             bin.set_child(actor);
         }).catch(e => {

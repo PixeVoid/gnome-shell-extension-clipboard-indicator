@@ -1,6 +1,6 @@
 <schemalist gettext-domain="gnome-shell-extensions">
-    <schema id="org.gnome.shell.extensions.clipboard-indicator"
-        path="/org/gnome/shell/extensions/clipboard-indicator/">
+    <schema id="org.gnome.shell.extensions.clipboard-indicator-custom"
+        path="/org/gnome/shell/extensions/clipboard-indicator-custom/">
 
     <key name="import-history-from" type="s">
         <default>''</default>

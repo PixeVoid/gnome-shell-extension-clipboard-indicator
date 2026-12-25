@@ -474,7 +474,7 @@ class Settings {
         this.schema.connect(`changed::${PrefsFields.IMPORT_HISTORY_FROM}`, () => this.#onImportDone());
     }
 
-    #cacheDirectory = `${GLib.get_user_cache_dir()}/clipboard-indicator@tudmotu.com`;
+    #cacheDirectory = `${GLib.get_user_cache_dir()}/clipboard-indicator-boo@void`;
     #importDirectory = null;
 
     #showError (message) {
