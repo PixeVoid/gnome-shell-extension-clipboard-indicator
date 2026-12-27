@@ -10,6 +10,7 @@ const FileTest = GLib.FileTest;
 export class Registry {
     #writing = false;
     #pendingWrite = null;
+    #fileOperations = new Map();
 
     constructor ({ settings, uuid }) {
         this.uuid = uuid;
@@ -216,17 +217,36 @@ export class Registry {
         return entries.filter(entry => entry !== null);
     }
 
-    #entryFileExists (entry) {
-        const filename = this.getEntryFilename(entry);
-        return GLib.file_test(filename, FileTest.EXISTS);
+    // Whether the file of this entry is on disk in full. A file that is only
+    // partly written exists too, but can't be loaded as an image
+    #isEntryFileComplete (entry) {
+        try {
+            return Gio.file_new_for_path(this.getEntryFilename(entry))
+                .query_info('standard::size', FileQueryInfoFlags.NONE, null)
+                .get_size() === entry.size();
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Writes and deletes of the same file run one at a time, in the order they
+    // were requested. The returned promise resolves once the operation is done
+    #queueFileOperation (filename, operation) {
+        const previous = this.#fileOperations.get(filename) ?? Promise.resolve();
+        const current = previous.then(operation).catch(e => {
+            console.error(`Clipboard Indicator: image file operation failed: ${e.message}`);
+        }).finally(() => {
+            if (this.#fileOperations.get(filename) === current)
+                this.#fileOperations.delete(filename);
+        });
+        this.#fileOperations.set(filename, current);
+        return current;
     }
 
     async getEntryAsImage (entry) {
         if (entry.isImage() === false) return;
 
-        if (this.#entryFileExists(entry) == false) {
-            await this.writeEntryFile(entry);
-        }
+        await this.writeEntryFile(entry);
 
         const gicon = Gio.icon_new_for_string(this.getEntryFilename(entry));
         const stIcon = new St.Icon({ gicon });
@@ -236,9 +256,7 @@ export class Registry {
     async getEntryAsTexture (entry) {
         if (entry.isImage() === false) return null;
 
-        if (this.#entryFileExists(entry) === false) {
-            await this.writeEntryFile(entry);
-        }
+        await this.writeEntryFile(entry);
 
         const file = Gio.file_new_for_path(this.getEntryFilename(entry));
         const scaleFactor = St.ThemeContext.get_for_stage(global.stage).scale_factor;
@@ -249,37 +267,41 @@ export class Registry {
         return `${this.REGISTRY_DIR}/${entry.hash()}`;
     }
 
-    async writeEntryFile (entry) {
-        if (this.#entryFileExists(entry)) return;
+    // Resolves once the file is complete on disk and safe to load
+    writeEntryFile (entry) {
+        const filename = this.getEntryFilename(entry);
 
-        let file = Gio.file_new_for_path(this.getEntryFilename(entry));
+        return this.#queueFileOperation(filename, () => {
+            if (this.#isEntryFileComplete(entry)) return;
 
-        return new Promise(resolve => {
-            file.replace_async(null, false, Gio.FileCreateFlags.NONE,
-                               GLib.PRIORITY_DEFAULT, null, (obj, res) => {
-
-                let stream = obj.replace_finish(res);
-
-                stream.write_bytes_async(entry.asBytes(), GLib.PRIORITY_DEFAULT,
-                                         null, (w_obj, w_res) => {
-
-                    w_obj.write_bytes_finish(w_res);
-                    stream.close(null);
-                    resolve();
-                });
+            return new Promise((resolve, reject) => {
+                GLib.mkdir_with_parents(this.REGISTRY_DIR, parseInt('0775', 8));
+                Gio.file_new_for_path(filename).replace_contents_bytes_async(
+                    entry.asBytes(), null, false,
+                    Gio.FileCreateFlags.REPLACE_DESTINATION, null, (file, res) => {
+                        try {
+                            resolve(file.replace_contents_finish(res));
+                        } catch (e) {
+                            reject(e);
+                        }
+                    });
             });
         });
     }
 
-    async deleteEntryFile (entry) {
-        const file = Gio.file_new_for_path(this.getEntryFilename(entry));
+    deleteEntryFile (entry) {
+        const filename = this.getEntryFilename(entry);
 
-        try {
-            await file.delete_async(GLib.PRIORITY_DEFAULT, null);
-        }
-        catch (e) {
-            console.error(e);
-        }
+        return this.#queueFileOperation(filename, () => new Promise((resolve, reject) => {
+            Gio.file_new_for_path(filename).delete_async(GLib.PRIORITY_DEFAULT, null, (file, res) => {
+                try {
+                    resolve(file.delete_finish(res));
+                } catch (e) {
+                    if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) resolve();
+                    else reject(e);
+                }
+            });
+        }));
     }
 
     clearCacheFolder() {
@@ -423,6 +445,10 @@ export class ClipboardEntry {
 
     setTag (tag) {
         this.#tag = tag || null;
+    }
+
+    size () {
+        return this.#bytes.length;
     }
 
     asBytes () {

@@ -23,6 +23,7 @@ import { boxLayoutOrientation } from './compat.js';
 const CLIPBOARD_TYPE = St.ClipboardType.CLIPBOARD;
 
 const INDICATOR_ICON = 'icons/ghost-symbolic.svg';
+const MIN_THUMBNAIL_SIZE = 8;
 
 let DELAYED_SELECTION_TIMEOUT = 750;
 let MAX_REGISTRY_LENGTH       = 15;
@@ -268,7 +269,7 @@ class ClipboardIndicator extends PanelMenu.Button {
         this._entryItem.add_child(this.searchEntry);
 
         this.menu.connect('open-state-changed', (self, open) => {
-            if (open) this.#fitListsToScreen();
+            if (open) this.#fitToScreen();
             this._setFocusOnOpenTimeout = setTimeout(() => {
                 if (!open) return;
 
@@ -582,9 +583,14 @@ class ClipboardIndicator extends PanelMenu.Button {
     #setEntryThumbnail (menuItem) {
         if (menuItem.previewImage) return;
 
+        // St doesn't report a texture that fails to load, so show an icon
+        // until the image is there. The frame is only added around an image
         const bin = new St.Bin({
-            style_class: 'clipboard-menu-img-preview',
             y_align: Clutter.ActorAlign.CENTER,
+            child: new St.Icon({
+                icon_name: 'image-x-generic-symbolic',
+                style_class: 'popup-menu-icon',
+            }),
         });
         let destroyed = false;
         bin.connect('destroy', () => destroyed = true);
@@ -593,42 +599,53 @@ class ClipboardIndicator extends PanelMenu.Button {
 
         this.registry.getEntryAsTexture(menuItem.entry).then(actor => {
             if (!actor) return;
-            if (destroyed) {
-                actor.destroy();
-                return;
-            }
 
-            // Sized relative to the screen, never enlarged past the original
-            const monitor = Main.layoutManager.currentMonitor;
-            this.#fitTexture(actor, monitor.width * 0.22, monitor.height * 0.18,
-                (width, height) => actor.set_size(width, height));
-            bin.set_child(actor);
+            this.#onTextureLoaded(actor, (width, height) => {
+                if (destroyed) return;
+                // Tiny images, like 1x1 pixels, would only show as a dot
+                if (Math.max(width, height) < MIN_THUMBNAIL_SIZE) return;
+
+                menuItem.fitThumbnail = () => {
+                    const monitor = Main.layoutManager.currentMonitor;
+                    actor.set_size(...this.#fitSize(width, height,
+                        monitor.width * 0.22, monitor.height * 0.18));
+                };
+                menuItem.fitThumbnail();
+                bin.child.destroy();
+                bin.add_style_class_name('clipboard-menu-img-preview');
+                bin.set_child(actor);
+            });
         }).catch(e => console.error('Clipboard Indicator: failed to load thumbnail', e));
     }
 
-    // Calls apply() with the size that fits the box, once the texture is loaded
-    #fitTexture (actor, maxW, maxH, apply) {
+    // Calls callback with the image size, once the texture is loaded
+    #onTextureLoaded (actor, callback) {
         let handlerId = 0;
         const disconnect = () => {
             if (handlerId) actor.disconnect(handlerId);
             handlerId = 0;
         };
-        const fit = () => {
-            const [, natW] = actor.get_preferred_width(-1);
-            const [, natH] = actor.get_preferred_height(-1);
-            if (natW <= 0 || natH <= 0) return false;
+        const onContent = () => {
+            const [, width] = actor.get_preferred_width(-1);
+            const [, height] = actor.get_preferred_height(-1);
+            if (width <= 0 || height <= 0) return false;
 
             disconnect();
-            const scale = Math.min(1, maxW / natW, maxH / natH);
-            apply(Math.round(natW * scale), Math.round(natH * scale));
+            callback(width, height);
             return true;
         };
 
         // A cached texture is already loaded and will not notify again
-        if (actor.content && fit()) return;
+        if (actor.content && onContent()) return;
 
-        handlerId = actor.connect('notify::content', fit);
+        handlerId = actor.connect('notify::content', onContent);
         actor.connect('destroy', disconnect);
+    }
+
+    // The size that fits the box, never enlarged past the original
+    #fitSize (width, height, maxWidth, maxHeight) {
+        const scale = Math.min(1, maxWidth / width, maxHeight / height);
+        return [width, height].map(length => Math.max(1, Math.round(length * scale)));
     }
 
     _findNextMenuItem (currentMenutItem) {
@@ -963,7 +980,8 @@ class ClipboardIndicator extends PanelMenu.Button {
         menuItem.destroy();
         this.clipItemsRadioGroup.splice(itemIdx,1);
 
-        if (menuItem.entry.isImage()) {
+        // A moved entry is added right back and still needs its file
+        if (event !== 'move' && menuItem.entry.isImage()) {
             this.registry.deleteEntryFile(menuItem.entry);
         }
 
@@ -1152,7 +1170,7 @@ class ClipboardIndicator extends PanelMenu.Button {
     }
 
     _moveItemFirst (item) {
-        this._removeEntry(item);
+        this._removeEntry(item, 'move');
         this._addEntry(item.entry, item.currentlySelected, false);
         this._updateCache();
     }
@@ -1784,7 +1802,8 @@ class ClipboardIndicator extends PanelMenu.Button {
         }, 50);
     }
 
-    #fitListsToScreen () {
+    // The menu may open on another monitor than last time
+    #fitToScreen () {
         const monitor = Main.layoutManager.currentMonitor;
         const { scaleFactor } = St.ThemeContext.get_for_stage(global.stage);
         // CSS pixels are multiplied by the scale factor, so divide it out
@@ -1792,6 +1811,7 @@ class ClipboardIndicator extends PanelMenu.Button {
 
         this.historyScrollView?.set_style(`max-height: ${height(0.55)}px;`);
         this.favoritesScrollView?.set_style(`max-height: ${height(0.3)}px;`);
+        this.clipItemsRadioGroup.forEach(item => item.fitThumbnail?.());
     }
 
     #showImagePreview (entry, onClose = null) {
@@ -1855,8 +1875,8 @@ class ClipboardIndicator extends PanelMenu.Button {
             if (this.#_imagePreviewOverlay !== overlay) return;
             if (!actor) return;
 
-            this.#fitTexture(actor, maxW, maxH,
-                (width, height) => bin.set_size(width, height));
+            this.#onTextureLoaded(actor, (width, height) =>
+                bin.set_size(...this.#fitSize(width, height, maxW, maxH)));
 
             bin.set_child(actor);
         }).catch(e => {
