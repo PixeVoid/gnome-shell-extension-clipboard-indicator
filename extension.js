@@ -95,6 +95,8 @@ function indicatorIcon (extensionPath) {
 const ClipboardIndicator = GObject.registerClass(
 class ClipboardIndicator extends PanelMenu.Button {
     #refreshInProgress = false;
+    #refreshRequested = false;
+    #topbarEntry = null;
     #_imagePreviewOverlay = null;
     #moveFirstOnClose = [];
     #moveFirstClosedId = 0;
@@ -193,6 +195,8 @@ class ClipboardIndicator extends PanelMenu.Button {
             return;
         }
 
+        this.#topbarEntry = entry;
+
         if (!entry || PRIVATEMODE) {
             this._buttonImgPreview.destroy_all_children();
             this._buttonText.set_text("...");
@@ -204,15 +208,20 @@ class ClipboardIndicator extends PanelMenu.Button {
             else if (entry.isImage()) {
                 this._buttonText.set_text('');
                 this._buttonImgPreview.destroy_all_children();
+                // Another entry may be shown by the time the image is ready
+                const isOutdated = () => this._destroyed || PRIVATEMODE || this.#topbarEntry !== entry;
                 this.registry.getEntryAsImage(entry).then(img => {
+                    if (isOutdated()) return;
+
                     img.add_style_class_name('clipboard-indicator-img-preview');
                     img.y_align = Clutter.ActorAlign.CENTER;
 
                     // icon only renders properly in setTimeout for some arcane reason
                     this._imagePreviewTimeout = setTimeout(() => {
+                        if (isOutdated()) return;
                         this._buttonImgPreview.set_child(img);
                     }, 0);
-                });
+                }).catch(e => console.error('Clipboard Indicator: failed to load top bar image', e));
             }
         }
     }
@@ -1127,7 +1136,12 @@ class ClipboardIndicator extends PanelMenu.Button {
 
         if (wmClass && EXCLUDED_APPS.includes(wmClass)) return; // Excluded app, do not.
 
-        if (this.#refreshInProgress) return;
+        // The clipboard changed again while it is being read. Read it once more
+        // afterwards, or the newest copy would be missed
+        if (this.#refreshInProgress) {
+            this.#refreshRequested = true;
+            return;
+        }
         this.#refreshInProgress = true;
 
         try {
@@ -1166,6 +1180,10 @@ class ClipboardIndicator extends PanelMenu.Button {
         }
         finally {
             this.#refreshInProgress = false;
+            if (this.#refreshRequested) {
+                this.#refreshRequested = false;
+                this._refreshIndicator();
+            }
         }
     }
 

@@ -132,9 +132,7 @@ export class Registry {
                                 }
                             }
                             const entriesPromises = registry.map(
-                                jsonEntry => {
-                                    return ClipboardEntry.fromJSON(jsonEntry)
-                                }
+                                jsonEntry => this.#readEntry(jsonEntry)
                             );
 
                             Promise.all(entriesPromises).then(clipboardEntries => {
@@ -185,6 +183,17 @@ export class Registry {
         });
     }
 
+    // Resolves to null for an entry that can't be read, so that one bad entry
+    // doesn't take the rest of the history with it
+    async #readEntry (jsonEntry) {
+        try {
+            return await ClipboardEntry.fromJSON(jsonEntry);
+        } catch (e) {
+            console.error(`Clipboard Indicator: skipped an unreadable entry: ${e.message}`);
+            return null;
+        }
+    }
+
     // Entries of a history archive extracted into directory. An image is
     // read only from a regular file in directory, never through a link
     async readImport (directory) {
@@ -213,7 +222,7 @@ export class Registry {
                 return false;
             }
         });
-        const entries = await Promise.all(jsonEntries.map(jsonEntry => ClipboardEntry.fromJSON(jsonEntry)));
+        const entries = await Promise.all(jsonEntries.map(jsonEntry => this.#readEntry(jsonEntry)));
         return entries.filter(entry => entry !== null);
     }
 
@@ -368,15 +377,11 @@ export class ClipboardEntry {
             }
             else {
                 bytes = await new Promise((resolve, reject) => file.load_contents_async(null, (obj, res) => {
-                    let [success, contents] = obj.load_contents_finish(res);
-
-                    if (success) {
-                        resolve(contents);
-                    }
-                    else {
-                        reject(
-                            new Error('Clipboard Indicator: could not read image file from cache')
-                        );
+                    // Throws when the file can't be read
+                    try {
+                        resolve(obj.load_contents_finish(res)[1]);
+                    } catch (e) {
+                        reject(e);
                     }
                 }));
             }
